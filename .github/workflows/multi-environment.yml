@@ -1,0 +1,114 @@
+name: Multi Environment Terraform Deployment
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+jobs:
+  # Environment-independent checks: run once, no AWS credentials needed.
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Init (no backend)
+        run: terraform init -backend=false
+
+      - name: Terraform Validate
+        run: terraform validate
+
+  # ONE job definition, expanded by the matrix into dev -> stage -> prod.
+  deploy:
+    name: Deploy ${{ matrix.environment }}
+    needs: validate
+    runs-on: ubuntu-latest
+
+    strategy:
+      # Run one environment at a time, in the order listed below.
+      max-parallel: 1
+      # If dev fails, stage and prod are cancelled.
+      fail-fast: true
+      matrix:
+        environment: [dev, stage, prod]
+
+    # Approval gates live on the GitHub environment:
+    #   dev   -> no reviewers (runs straight away)
+    #   stage -> required reviewer  (= approval after dev)
+    #   prod  -> required reviewer  (= approval after stage)
+    environment: ${{ matrix.environment }}
+
+    # Never let two runs touch the same environment's state at once.
+    concurrency:
+      group: terraform-${{ matrix.environment }}
+      cancel-in-progress: false
+
+    defaults:
+      run:
+        working-directory: terraform
+
+    env:
+      TF_VAR_environment: ${{ matrix.environment }}
+      TF_VAR_aws_region: ${{ vars.AWS_REGION || 'us-east-1' }}
+      TF_IN_AUTOMATION: "true"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      # Secrets are resolved per environment: if dev/stage/prod each define
+      # their own AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (environment
+      # secrets), each job gets that environment's credentials. Today they
+      # can all be the same account; later each can point to its own account.
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Show AWS identity
+        run: aws sts get-caller-identity
+
+      # Separate state file per environment in the same bucket.
+      - name: Terraform Init
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=day5a2/${{ matrix.environment }}/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -backend-config="use_lockfile=true" \
+            -backend-config="encrypt=true"
+
+      - name: Terraform Plan
+        run: terraform plan -input=false -out=tfplan
+
+      - name: Terraform Apply
+        run: terraform apply -input=false -auto-approve tfplan
+
+      - name: Job Summary
+        run: |
+          {
+            echo "### ${{ matrix.environment }} deployed"
+            echo '```'
+            terraform output -no-color
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
